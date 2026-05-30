@@ -1,0 +1,29 @@
+server:
+  address: ":8080"
+
+routes:
+  - name: test-service
+    path: /
+    match_type: prefix
+
+    upstreams:
+      - url: http://localhost:9001
+
+    plugins:
+      - name: logger
+
+plugins:
+  logger:
+    format: json
+    level: info
+    write_to_file: true
+    log_request_body: false
+    log_response_body: false
+    body_size_limit: 0
+    allowed_body_content_types:
+      - application/json
+      - text/plain
+      - text/html
+      - application/xml
+      - text/xml
+      - application/x-www-form-urlencoded
