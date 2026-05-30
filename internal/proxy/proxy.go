@@ -73,7 +73,13 @@ func (p *Proxy) Forward(ctx *plugin.Context) error {
 
 	resp, err := p.client.Do(outReq)
 	if err != nil {
+		if ctx.Route.ReportResult != nil {
+			ctx.Route.ReportResult(false)
+		}
 		return fmt.Errorf("forward request to upstream: %w", err)
+	}
+	if ctx.Route.ReportResult != nil {
+		ctx.Route.ReportResult(resp.StatusCode < 500) // 5xx считаеется отказом
 	}
 	defer resp.Body.Close()
 

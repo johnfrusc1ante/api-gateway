@@ -98,8 +98,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx.Route = plugin.Route{
-		Name:   match.RouteName,
-		Target: match.Target,
+		Name:         match.RouteName,
+		Target:       match.Target,
+		ReportResult: match.ReportResult,
 	}
 
 	chain := plugin.NewChain(match.Plugins)

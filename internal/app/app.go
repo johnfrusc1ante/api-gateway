@@ -54,7 +54,7 @@ func New(configPath string, registry *plugin.Registry, logger *slog.Logger) (*Ap
 		return nil, fmt.Errorf("validate plugins: %w", err)
 	}
 
-	routes, plugins, err := buildRoutes(cfg, registry)
+	routes, plugins, err := buildRoutes(cfg, registry, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +156,7 @@ func (a *App) Reload() error {
 		return fmt.Errorf("validate plugins: %w", err)
 	}
 
-	routes, newPlugins, err := buildRoutes(cfg, a.registry)
+	routes, newPlugins, err := buildRoutes(cfg, a.registry, a.logger)
 	if err != nil {
 		return err
 	}
@@ -216,7 +216,7 @@ func fileHash(path string) ([32]byte, error) {
 	return sha256.Sum256(data), nil
 }
 
-func buildRoutes(cfg *config.Config, registry *plugin.Registry) ([]router.Route, []plugin.Plugin, error) {
+func buildRoutes(cfg *config.Config, registry *plugin.Registry, logger *slog.Logger) ([]router.Route, []plugin.Plugin, error) {
 	routes := make([]router.Route, 0, len(cfg.Routes))
 	allPlugins := make([]plugin.Plugin, 0)
 
@@ -226,7 +226,7 @@ func buildRoutes(cfg *config.Config, registry *plugin.Registry) ([]router.Route,
 			return nil, nil, fmt.Errorf("build plugins for route %q: %w", routeCfg.Name, err)
 		}
 
-		route, err := router.NewRoute(routeCfg, routePlugins)
+		route, err := router.NewRoute(routeCfg, routePlugins, logger)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -52,7 +52,9 @@ type UpstreamConfig struct {
 }
 
 type BalancingConfig struct {
-	Strategy string `yaml:"strategy"`
+	Strategy              string `yaml:"strategy"`
+	HealthThreshold       int    `yaml:"health_threshold"`
+	HealthCooldownSeconds int    `yaml:"health_cooldown_seconds"`
 }
 
 type RoutePluginRef struct {

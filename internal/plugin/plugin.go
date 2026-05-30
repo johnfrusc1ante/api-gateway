@@ -137,8 +137,9 @@ func (r *response) Commit() error {
 }
 
 type Route struct {
-	Name   string
-	Target string
+	Name         string
+	Target       string
+	ReportResult func(success bool)
 }
 
 type Context struct {

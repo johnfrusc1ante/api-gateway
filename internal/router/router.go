@@ -3,9 +3,11 @@ package router
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"diplo/internal/config"
 	"diplo/internal/plugin"
@@ -17,9 +19,10 @@ var (
 )
 
 type Match struct {
-	RouteName string
-	Target    string
-	Plugins   []plugin.Plugin
+	RouteName    string
+	Target       string
+	Plugins      []plugin.Plugin
+	ReportResult func(success bool)
 }
 
 type Route struct {
@@ -30,6 +33,7 @@ type Route struct {
 	Upstreams []config.UpstreamConfig
 	Balancer  Balancer
 	Plugins   []plugin.Plugin
+	health    *healthTracker
 }
 
 type Router struct {
@@ -49,6 +53,7 @@ func New(routes []Route) *Router {
 func NewRoute(
 	cfg config.RouteConfig,
 	plugins []plugin.Plugin,
+	logger *slog.Logger,
 ) (Route, error) {
 	balancer, err := NewBalancer(cfg.Balancing.Strategy)
 	if err != nil {
@@ -63,6 +68,11 @@ func NewRoute(
 		Upstreams: cfg.Upstreams,
 		Balancer:  balancer,
 		Plugins:   plugins,
+		health: newHealthTracker(
+			cfg.Balancing.HealthThreshold,
+			time.Duration(cfg.Balancing.HealthCooldownSeconds)*time.Second,
+			logger,
+		),
 	}, nil
 }
 
@@ -85,15 +95,27 @@ func (r *Router) Match(req *http.Request) (*Match, error) {
 			return nil, ErrMethodNotAllowed
 		}
 
-		target, err := route.Balancer.Select(req, route.Upstreams)
+		healthy := route.health.healthy(route.Upstreams)
+
+		target, err := route.Balancer.Select(req, healthy)
 		if err != nil {
 			return nil, fmt.Errorf("select upstream for route %q: %w", route.Name, err)
 		}
 
+		selected := route
+		targetURL := target.URL
+
 		return &Match{
 			RouteName: route.Name,
-			Target:    target.URL,
+			Target:    targetURL,
 			Plugins:   route.Plugins,
+			ReportResult: func(success bool) {
+				if success {
+					selected.health.markSuccess(targetURL)
+				} else {
+					selected.health.markFailure(targetURL)
+				}
+			},
 		}, nil
 	}
 
