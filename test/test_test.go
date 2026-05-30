@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,7 +18,7 @@ import (
 	"diplo/internal/plugin"
 )
 
-func Test(t *testing.T) {
+func Test1(t *testing.T) {
 	const (
 		goroutines      = 100
 		requestInterval = 10 * time.Millisecond
@@ -25,137 +26,109 @@ func Test(t *testing.T) {
 	)
 
 	type upstreamState struct {
-		mu            sync.Mutex
-		routeName     string
-		upstreamIndex int
-		expectedPaths map[string]struct{}
-		receivedCount int
-		receivedWrong bool
-		wrongExamples []string
-	}
-
-	makeUpstream := func(state *upstreamState) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			state.mu.Lock()
-			state.receivedCount++
-
-			if _, ok := state.expectedPaths[r.URL.Path]; !ok {
-				state.receivedWrong = true
-				state.wrongExamples = append(state.wrongExamples, r.URL.Path)
-			}
-
-			state.mu.Unlock()
-
-			w.WriteHeader(http.StatusOK)
-			fmt.Fprintf(w, "%s-%d\n", state.routeName, state.upstreamIndex)
-		}))
+		mu    sync.Mutex
+		count int
+		wrong []string
 	}
 
 	type routeGroup struct {
 		name      string
 		path      string
+		paths     []string
 		states    []*upstreamState
 		upstreams []*httptest.Server
 	}
 
-	makeRouteGroup := func(name string, path string, expectedPaths map[string]struct{}) *routeGroup {
-		group := &routeGroup{
-			name:      name,
-			path:      path,
-			states:    make([]*upstreamState, 0, upstreamsCount),
-			upstreams: make([]*httptest.Server, 0, upstreamsCount),
+	makePathSet := func(paths []string) map[string]struct{} {
+		result := make(map[string]struct{}, len(paths))
+		for _, path := range paths {
+			result[path] = struct{}{}
 		}
+		return result
+	}
 
-		for i := 0; i < upstreamsCount; i++ {
-			state := &upstreamState{
-				routeName:     name,
-				upstreamIndex: i + 1,
-				expectedPaths: expectedPaths,
+	makeUpstream := func(state *upstreamState, allowed map[string]struct{}, routeName string, upstreamIndex int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			state.mu.Lock()
+			state.count++
+
+			if _, ok := allowed[r.URL.Path]; !ok {
+				state.wrong = append(state.wrong, r.URL.Path)
 			}
 
-			srv := makeUpstream(state)
+			state.mu.Unlock()
+
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintf(w, "%s-%d\n", routeName, upstreamIndex)
+		}))
+	}
+
+	groups := []*routeGroup{
+		{
+			name: "user",
+			path: "/api/users",
+			paths: []string{
+				"/api/users",
+				"/api/users/15",
+				"/api/users/15/profile",
+			},
+		},
+		{
+			name: "orders",
+			path: "/api/users/15/orders",
+			paths: []string{
+				"/api/users/15/orders",
+				"/api/users/15/orders/42",
+				"/api/users/15/orders/69",
+				"/api/users/15/orders/100/items",
+			},
+		},
+		{
+			name: "items",
+			path: "/api/users/15/orders/69/items",
+			paths: []string{
+				"/api/users/15/orders/69/items",
+				"/api/users/15/orders/69/items/777",
+			},
+		},
+	}
+
+	for _, group := range groups {
+		allowed := makePathSet(group.paths)
+
+		for i := 0; i < upstreamsCount; i++ {
+			state := &upstreamState{}
+			server := makeUpstream(state, allowed, group.name, i+1)
 
 			group.states = append(group.states, state)
-			group.upstreams = append(group.upstreams, srv)
-		}
+			group.upstreams = append(group.upstreams, server)
 
-		return group
-	}
-
-	closeRouteGroup := func(group *routeGroup) {
-		for _, srv := range group.upstreams {
-			srv.Close()
+			defer server.Close()
 		}
 	}
 
-	userGroup := makeRouteGroup("user", "/api/users", map[string]struct{}{
-		"/api/users":            {},
-		"/api/users/15":         {},
-		"/api/users/15/profile": {},
-	})
-	defer closeRouteGroup(userGroup)
-
-	ordersGroup := makeRouteGroup("orders", "/api/users/15/orders", map[string]struct{}{
-		"/api/users/15/orders":           {},
-		"/api/users/15/orders/42":        {},
-		"/api/users/15/orders/69":        {},
-		"/api/users/15/orders/100/items": {},
-	})
-	defer closeRouteGroup(ordersGroup)
-
-	itemsGroup := makeRouteGroup("items", "/api/users/15/orders/69/items", map[string]struct{}{
-		"/api/users/15/orders/69/items":     {},
-		"/api/users/15/orders/69/items/777": {},
-	})
-	defer closeRouteGroup(itemsGroup)
-
-	configYAML := fmt.Sprintf(`
+	var config strings.Builder
+	config.WriteString(`
 server:
   address: ":8080"
 
 routes:
-  - name: user
-    path: /api/users
+`)
+
+	for _, group := range groups {
+		fmt.Fprintf(&config, `
+  - name: %s
+    path: %s
     match_type: prefix
     balancing:
       strategy: round_robin
     upstreams:
-      - url: %s
-      - url: %s
-      - url: %s
+`, group.name, group.path)
 
-  - name: orders
-    path: /api/users/15/orders
-    match_type: prefix
-    balancing:
-      strategy: round_robin
-    upstreams:
-      - url: %s
-      - url: %s
-      - url: %s
-
-  - name: items
-    path: /api/users/15/orders/69/items
-    match_type: prefix
-    balancing:
-      strategy: round_robin
-    upstreams:
-      - url: %s
-      - url: %s
-      - url: %s
-`,
-		userGroup.upstreams[0].URL,
-		userGroup.upstreams[1].URL,
-		userGroup.upstreams[2].URL,
-
-		ordersGroup.upstreams[0].URL,
-		ordersGroup.upstreams[1].URL,
-		ordersGroup.upstreams[2].URL,
-
-		itemsGroup.upstreams[0].URL,
-		itemsGroup.upstreams[1].URL,
-		itemsGroup.upstreams[2].URL,
-	)
+		for _, upstream := range group.upstreams {
+			fmt.Fprintf(&config, "      - url: %s\n", upstream.URL)
+		}
+	}
 
 	tmpFile, err := os.CreateTemp("", "gateway-config-*.yaml")
 	if err != nil {
@@ -163,10 +136,9 @@ routes:
 	}
 	defer os.Remove(tmpFile.Name())
 
-	if _, err := tmpFile.WriteString(configYAML); err != nil {
+	if err := os.WriteFile(tmpFile.Name(), []byte(config.String()), 0644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	tmpFile.Close()
 
 	registry := plugin.NewRegistry()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -181,38 +153,34 @@ routes:
 	defer gatewayServer.Close()
 
 	type scenario struct {
-		path      string
-		routeName string
+		path       string
+		routeIndex int
 	}
 
-	scenarios := []scenario{
-		{"/api/users", "user"},
-		{"/api/users/15", "user"},
-		{"/api/users/15/profile", "user"},
-
-		{"/api/users/15/orders", "orders"},
-		{"/api/users/15/orders/42", "orders"},
-		{"/api/users/15/orders/69", "orders"},
-		{"/api/users/15/orders/100/items", "orders"},
-
-		{"/api/users/15/orders/69/items", "items"},
-		{"/api/users/15/orders/69/items/777", "items"},
+	var scenarios []scenario
+	for routeIndex, group := range groups {
+		for _, path := range group.paths {
+			scenarios = append(scenarios, scenario{
+				path:       path,
+				routeIndex: routeIndex,
+			})
+		}
 	}
-
-	start := make(chan struct{})
-	var wg sync.WaitGroup
 
 	type result struct {
-		path      string
-		routeName string
-		duration  time.Duration
-		status    int
-		err       error
+		path       string
+		routeIndex int
+		duration   time.Duration
+		status     int
+		err        error
 	}
 
 	totalRequests := goroutines * len(scenarios)
 	results := make([]result, 0, totalRequests)
+
 	var resultsMu sync.Mutex
+	var wg sync.WaitGroup
+	start := make(chan struct{})
 
 	client := &http.Client{
 		Transport: &http.Transport{
@@ -222,34 +190,32 @@ routes:
 		},
 	}
 
-	for g := 0; g < goroutines; g++ {
+	for i := 0; i < goroutines; i++ {
 		wg.Add(1)
 
 		go func() {
 			defer wg.Done()
-
 			<-start
 
 			for _, sc := range scenarios {
 				began := time.Now()
 				resp, err := client.Get(gatewayServer.URL + sc.path)
-				elapsed := time.Since(began)
 
-				r := result{
-					path:      sc.path,
-					routeName: sc.routeName,
-					duration:  elapsed,
-					err:       err,
+				res := result{
+					path:       sc.path,
+					routeIndex: sc.routeIndex,
+					duration:   time.Since(began),
+					err:        err,
 				}
 
 				if err == nil {
-					r.status = resp.StatusCode
+					res.status = resp.StatusCode
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 				}
 
 				resultsMu.Lock()
-				results = append(results, r)
+				results = append(results, res)
 				resultsMu.Unlock()
 
 				time.Sleep(requestInterval)
@@ -263,37 +229,24 @@ routes:
 	overallElapsed := time.Since(overallStart)
 
 	durations := make([]time.Duration, 0, totalRequests)
-	failedRequests := 0
+	expectedPerRoute := make([]int, len(groups))
+	failed := 0
 
-	expectedPerRoute := map[string]int{
-		"user":   0,
-		"orders": 0,
-		"items":  0,
-	}
-
-	for _, r := range results {
-		if r.err != nil {
-			t.Errorf("request to %s failed: %v", r.path, r.err)
-			failedRequests++
+	for _, res := range results {
+		if res.err != nil {
+			t.Errorf("request to %s failed: %v", res.path, res.err)
+			failed++
 			continue
 		}
 
-		if r.status != http.StatusOK {
-			t.Errorf("request to %s: expected 200, got %d", r.path, r.status)
-			failedRequests++
+		if res.status != http.StatusOK {
+			t.Errorf("request to %s: expected 200, got %d", res.path, res.status)
+			failed++
 			continue
 		}
 
-		durations = append(durations, r.duration)
-		expectedPerRoute[r.routeName]++
-	}
-
-	successCount := totalRequests - failedRequests
-
-	groups := []*routeGroup{
-		userGroup,
-		ordersGroup,
-		itemsGroup,
+		durations = append(durations, res.duration)
+		expectedPerRoute[res.routeIndex]++
 	}
 
 	expectedRoundRobinCount := func(total int, upstreamIndex int) int {
@@ -307,40 +260,39 @@ routes:
 		return base
 	}
 
-	for _, group := range groups {
-		expectedTotal := expectedPerRoute[group.name]
+	for routeIndex, group := range groups {
+		expectedTotal := expectedPerRoute[routeIndex]
 		actualTotal := 0
 
-		for i, state := range group.states {
+		for upstreamIndex, state := range group.states {
 			state.mu.Lock()
-			actual := state.receivedCount
-			receivedWrong := state.receivedWrong
-			examples := append([]string(nil), state.wrongExamples...)
+			actual := state.count
+			wrong := append([]string(nil), state.wrong...)
 			state.mu.Unlock()
 
 			actualTotal += actual
 
-			expected := expectedRoundRobinCount(expectedTotal, i)
+			expected := expectedRoundRobinCount(expectedTotal, upstreamIndex)
 			if actual != expected {
 				t.Errorf(
 					"route %s upstream %d: expected %d requests, got %d",
 					group.name,
-					i+1,
+					upstreamIndex+1,
 					expected,
 					actual,
 				)
 			}
 
-			if receivedWrong {
-				if len(examples) > 5 {
-					examples = examples[:5]
+			if len(wrong) > 0 {
+				if len(wrong) > 5 {
+					wrong = wrong[:5]
 				}
 
 				t.Errorf(
 					"route %s upstream %d received unexpected paths: %v",
 					group.name,
-					i+1,
-					examples,
+					upstreamIndex+1,
+					wrong,
 				)
 			}
 		}
@@ -364,27 +316,29 @@ routes:
 			return 0
 		}
 
-		idx := int(float64(len(durations)) * p / 100.0)
-		if idx >= len(durations) {
-			idx = len(durations) - 1
+		index := int(float64(len(durations)) * p / 100)
+		if index >= len(durations) {
+			index = len(durations) - 1
 		}
 
-		return durations[idx]
+		return durations[index]
 	}
 
 	var totalDuration time.Duration
-	for _, d := range durations {
-		totalDuration += d
+	for _, duration := range durations {
+		totalDuration += duration
 	}
+
+	success := totalRequests - failed
 
 	t.Logf("goroutines: %d, requests per goroutine: %d, total: %d",
 		goroutines, len(scenarios), totalRequests)
-	t.Logf("succeeded: %d, failed: %d", successCount, failedRequests)
+	t.Logf("succeeded: %d, failed: %d", success, failed)
 	t.Logf("overall wall-clock time: %v", overallElapsed)
 
-	if successCount > 0 {
+	if success > 0 {
 		t.Logf("latency: avg=%v, p50=%v, p95=%v, p99=%v, min=%v, max=%v",
-			totalDuration/time.Duration(successCount),
+			totalDuration/time.Duration(success),
 			percentile(50),
 			percentile(95),
 			percentile(99),
@@ -393,19 +347,19 @@ routes:
 		)
 	}
 
-	for _, group := range groups {
-		expectedTotal := expectedPerRoute[group.name]
+	for routeIndex, group := range groups {
+		expectedTotal := expectedPerRoute[routeIndex]
 
-		for i, state := range group.states {
+		for upstreamIndex, state := range group.states {
 			state.mu.Lock()
-			actual := state.receivedCount
+			actual := state.count
 			state.mu.Unlock()
 
-			expected := expectedRoundRobinCount(expectedTotal, i)
+			expected := expectedRoundRobinCount(expectedTotal, upstreamIndex)
 
 			t.Logf("route %-6s upstream %d: expected %d, received %d",
 				group.name,
-				i+1,
+				upstreamIndex+1,
 				expected,
 				actual,
 			)
